@@ -3,73 +3,135 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one instead of racing it.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+# The job only talks to the local Docker daemon and fetches a public repo.
+permissions: {}
+
 jobs:
   deploy:
-    runs-on: self-hosted
+    # Impostor is served from newmini, which has its own runner registered to
+    # this repo only (label `newmini`). The org-wide runner on the old mini does
+    # not carry that label and must never run this job.
+    runs-on: [self-hosted, newmini]
+    # This repo is public and the runner is a home machine: deploy only for
+    # main of this repository, never for a pull request (fork or otherwise).
+    if: >-
+      github.repository == 'nathanblatter/impostor' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' &&
+      github.event_name != 'pull_request_target'
+    timeout-minutes: 30
     steps:
       - name: Deploy
+        shell: bash
         run: |
-          # Deploy from a dedicated checkout, never from the dev working tree in ~/dev
-          # (which may be on another branch). The checkout is disposable: hard-reset to main.
+          set -euo pipefail
+
+          # Deploy from the dedicated checkout the pipeline owns, never from a dev
+          # working tree. The checkout is disposable: hard-reset to main. `.env`
+          # and `docker-compose.override.yml` are untracked there and survive.
           cd /Users/nathanblatter/deploy/impostor
           git fetch origin main
           git reset --hard origin/main
+          echo "Deploying $(git rev-parse HEAD)"
 
-          # Build new image
-          docker compose build --no-cache app
+          IMAGE_REF=$(docker compose config --images app)
+          ROLLBACK_REF="${IMAGE_REF%:*}:previous"
 
-          # Get current running container ID
+          # Remember what is serving now, so a bad build can be undone.
           OLD_CONTAINER=$(docker compose ps -q app 2>/dev/null | head -1)
-
-          if [ -z "$OLD_CONTAINER" ]; then
-            echo "No existing container, starting fresh..."
-            docker compose up -d
-            exit 0
+          PREV_IMAGE_ID=""
+          if [ -n "$OLD_CONTAINER" ]; then
+            PREV_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$OLD_CONTAINER")
           fi
+          echo "Image: $IMAGE_REF | serving now: ${PREV_IMAGE_ID:-nothing}"
 
-          # Scale up: start new container alongside old
-          # Roll the tunnel only when its image/config changed (a cloudflared
-          # security bump, say). --no-deps keeps compose off the app replicas,
-          # and the tunnel publishes no host port, so this is safe here.
-          docker compose up -d --no-deps tunnel
+          # Build first: if the build fails, nothing running has been touched.
+          docker compose build --no-cache app
+          NEW_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")
+          echo "Built image: $NEW_IMAGE_ID"
 
-          echo "Scaling up to 2 replicas..."
-          docker compose up -d --scale app=2 --no-recreate
-
-          # Identify new container
-          NEW_CONTAINER=$(docker compose ps -q app | grep -v "^${OLD_CONTAINER}$" | head -1)
-          if [ -z "$NEW_CONTAINER" ]; then
-            echo "ERROR: Could not identify new container"
-            exit 1
-          fi
-          echo "Old: $OLD_CONTAINER | New: $NEW_CONTAINER"
-
-          # Wait for health check to pass
-          echo "Waiting for new container to be healthy..."
-          HEALTHY=false
-          for i in $(seq 1 40); do
-            STATUS=$(docker inspect --format='{{.State.Health.Status}}' "$NEW_CONTAINER" 2>/dev/null)
-            if [ "$STATUS" = "healthy" ]; then
-              HEALTHY=true
-              echo "New container is healthy!"
-              break
-            elif [ "$STATUS" = "unhealthy" ]; then
-              echo "ERROR: New container is unhealthy, rolling back..."
-              docker stop "$NEW_CONTAINER" && docker rm "$NEW_CONTAINER"
-              exit 1
-            else
-              echo "  Status: ${STATUS:-starting} ($i/40)..."
+          wait_healthy() {
+            local cid status i
+            for i in $(seq 1 40); do
+              cid=$(docker compose ps -q app 2>/dev/null | head -1)
+              status=""
+              if [ -n "$cid" ]; then
+                status=$(docker inspect --format '{{.State.Health.Status}}' "$cid" 2>/dev/null || true)
+              fi
+              if [ "$status" = "healthy" ]; then
+                echo "App container ${cid:0:12} is healthy"
+                return 0
+              elif [ "$status" = "unhealthy" ]; then
+                echo "App container ${cid:0:12} is unhealthy"
+                return 1
+              fi
+              echo "  Status: ${status:-starting} ($i/40)..."
               sleep 5
-            fi
-          done
+            done
+            echo "Health check timed out"
+            return 1
+          }
 
-          if [ "$HEALTHY" != "true" ]; then
-            echo "ERROR: Health check timed out, rolling back..."
-            docker stop "$NEW_CONTAINER" && docker rm "$NEW_CONTAINER"
+          rollback() {
+            echo "ERROR: $1"
+            docker compose logs --tail 80 app || true
+            if [ -z "$PREV_IMAGE_ID" ]; then
+              echo "No previous image to roll back to."
+              exit 1
+            fi
+            echo "Rolling back to previous image $PREV_IMAGE_ID..."
+            docker tag "$PREV_IMAGE_ID" "$IMAGE_REF"
+            docker compose up -d --no-build --force-recreate app
+            if wait_healthy; then
+              echo "Rolled back: the previous image is serving again."
+            else
+              echo "ROLLBACK FAILED: the app is not healthy. Needs a human."
+            fi
             exit 1
+          }
+
+          # Plain recreate, never two replicas: rooms live in process memory, so a
+          # second app container behind the same tunnel splits players between
+          # processes. The cost is a few seconds of downtime and every game in
+          # progress ends. `up -d` recreates the app on the new image, starts
+          # anything that is not running, and recreates the tunnel only when its
+          # own image or config changed.
+          echo "Recreating app on the new image..."
+          docker compose up -d --no-build || rollback "docker compose up failed"
+          wait_healthy || rollback "new container did not become healthy"
+
+          RUNNING_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q app | head -1)")
+          if [ "$RUNNING_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+            rollback "app is running $RUNNING_IMAGE_ID, expected $NEW_IMAGE_ID"
           fi
 
-          # Stop old container
-          echo "Removing old container..."
-          docker stop "$OLD_CONTAINER" && docker rm "$OLD_CONTAINER"
-          echo "Zero-downtime deploy complete!"
+          # Keep exactly one earlier image by name for a manual rollback, and drop
+          # the untagged leftovers so the disk does not fill up build by build.
+          if [ -n "$PREV_IMAGE_ID" ] && [ "$PREV_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
+            docker tag "$PREV_IMAGE_ID" "$ROLLBACK_REF"
+          fi
+          docker image prune -f >/dev/null || true
+
+          docker compose ps
+          echo "Deploy complete: $(git rev-parse --short HEAD) running as $NEW_IMAGE_ID"
+
+      - name: Smoke test through the tunnel
+        shell: bash
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' https://impostor.nathanblatter.com/ || true)
+            if [ "$code" = "200" ]; then
+              echo "https://impostor.nathanblatter.com/ -> 200"
+              exit 0
+            fi
+            echo "  got ${code:-no response} ($i/12)..."
+            sleep 5
+          done
+          echo "ERROR: the site did not answer 200 through the Cloudflare tunnel"
+          exit 1

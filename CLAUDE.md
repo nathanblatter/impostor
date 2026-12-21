@@ -5,7 +5,8 @@
 # Conventions
 
 - Mobile-first party game platform: WS room/mode architecture (Impostor, Spyfall, Mafia, Codenames, Secret Hitler, etc.), esbuild via `node build.mjs`, strict TS — run `npm run typecheck` before marking work done.
-- Deploy = push to `main` → self-hosted runner, zero-downtime docker-scale deploy (Docker Compose, shared Postgres, Cloudflare tunnel).
+- Deploy = push to `main` → `.github/workflows/deploy.yml` on the **newmini** runner (`newmini-impostor`, registered to this repo only, labels `self-hosted` + `newmini`). Impostor runs on newmini from `~/deploy/impostor`, a git checkout the pipeline owns (hard-reset to `main` on every deploy; `.env` and `docker-compose.override.yml` are untracked there and stay). Docker Compose, Cloudflare tunnel, shared Postgres on the old mini over Tailscale. Nothing for Impostor runs on the old mini; never start it there (a second tunnel connector splits traffic).
+- **A deploy or any restart ends every game in progress.** Rooms live in process memory (`server/RoomManager.ts`), so the deploy is a plain rebuild and recreate of the single app container (a few seconds of downtime), with a health check and an automatic rollback to the previous image. Never run two app replicas.
 - AI features (word/hint generation, ghost players) call Claude with static fallbacks — `ANTHROPIC_API_KEY` must be in the container env.
 - Mobile UX is a first-class constraint: safe areas, PWA, wake lock, QR join.
 - This is the consolidation target for Nathan's game sites — add modes here, never to the standalone apps.
