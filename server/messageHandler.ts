@@ -194,6 +194,14 @@ export async function handleMessage(
   ip: string,
   aiThrottle: AiThrottle
 ): Promise<string | null> {
+  // msg is whatever JSON.parse returned, and `null` is valid JSON. Reading
+  // `.type` of null threw inside this async function and took the process
+  // down. (Numbers, strings and arrays have no usable `type` and fall through
+  // to "Unknown message type" below.)
+  if (msg == null) {
+    ws.send(JSON.stringify({ type: "ERROR", message: "Invalid message" }));
+    return null;
+  }
   switch (msg.type) {
     case "PING": {
       ws.send(JSON.stringify({ type: "PONG" }));

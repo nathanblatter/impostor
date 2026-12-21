@@ -286,9 +286,21 @@ wss.on("connection", (ws: WebSocket, req) => {
       return;
     }
 
-    handleMessage(ws, msg, playerId, ip, aiThrottle).then((newId) => {
-      if (newId) playerId = newId;
-    });
+    // One bad message must never end everyone's game: an exception from the
+    // handler (or from a room method it calls) is logged and answered, not left
+    // as an unhandled rejection, which exits the process.
+    handleMessage(ws, msg, playerId, ip, aiThrottle)
+      .then((newId) => {
+        if (newId) playerId = newId;
+      })
+      .catch((err) => {
+        console.error("handleMessage failed:", err);
+        try {
+          ws.send(JSON.stringify({ type: "ERROR", message: "Something went wrong" }));
+        } catch {
+          // the socket is already gone
+        }
+      });
   });
 
   ws.on("close", () => {

@@ -582,6 +582,18 @@ describe("connection-level messages", () => {
     expect(await send(conn, { type: "LEAVE_ROOM" }, null)).toEqual({ returned: null, did: [] });
   });
 
+  it("a JSON null frame gets an error instead of throwing, and other non-objects are unknown types", async () => {
+    h.room = stubRoom();
+    const conn = await connect();
+    const invalid = { returned: null, did: [error("Invalid message")] };
+    expect(await send(conn, null)).toEqual(invalid);
+    expect(await send(conn, null, null)).toEqual(invalid);
+    const unknown = { returned: null, did: [error("Unknown message type")] };
+    for (const frame of [7, true, "PING", [{ type: "PING" }]]) {
+      expect(await send(conn, frame)).toEqual(unknown);
+    }
+  });
+
   it("an unknown message type gets an error, with or without a player or a room", async () => {
     h.room = stubRoom();
     const conn = await connect();
