@@ -118,7 +118,12 @@ describe("session cookie", () => {
     const [payload, sig] = cookie.split(".");
     const forged = `${Buffer.from(JSON.stringify({ ...s, sub: "owner" })).toString("base64url")}.${sig}`;
     expect(decodeSession(forged, secret)).toBeNull();
-    expect(decodeSession(`${payload}.${sig.slice(0, -1)}A`, secret)).toBeNull();
+    // Change the FIRST signature character. Swapping the last one for "A" was a
+    // no-op whenever the signature already ended in "A" (1 run in 16, since the
+    // last base64url character of a 32-byte MAC carries only four bits), and the
+    // unchanged cookie was then correctly accepted, failing this test.
+    const flipped = (sig[0] === "A" ? "B" : "A") + sig.slice(1);
+    expect(decodeSession(`${payload}.${flipped}`, secret)).toBeNull();
     expect(decodeSession(cookie, "another-secret")).toBeNull();
     expect(decodeSession(encodeSession({ sub: "x", exp: now() - 1 }, secret), secret)).toBeNull();
     expect(decodeSession("garbage", secret)).toBeNull();
