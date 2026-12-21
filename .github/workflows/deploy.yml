@@ -13,7 +13,26 @@ concurrency:
 permissions: {}
 
 jobs:
+  # The gate: nothing deploys unless the typecheck and the tests pass. It runs
+  # on a GitHub-hosted runner (free for a public repo), so the home machine only
+  # ever builds code that already passed.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   deploy:
+    needs: test
     # Impostor is served from newmini, which has its own runner registered to
     # this repo only (label `newmini`). The org-wide runner on the old mini does
     # not carry that label and must never run this job.
