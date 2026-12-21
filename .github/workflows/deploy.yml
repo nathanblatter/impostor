@@ -51,6 +51,16 @@ jobs:
           fi
           echo "Image: $IMAGE_REF | serving now: ${PREV_IMAGE_ID:-nothing}"
 
+          # Pin the serving image under the rollback name BEFORE building. This
+          # Docker uses the containerd image store, where rebuilding
+          # "$IMAGE_REF" leaves the old image with no name and it is deleted
+          # outright, so its id is gone by the time a rollback (or the
+          # keep-one-earlier-image step) wants it (run 50759713359, 2026-12-21).
+          HAVE_ROLLBACK=""
+          if [ -n "$PREV_IMAGE_ID" ] && docker tag "$PREV_IMAGE_ID" "$ROLLBACK_REF"; then
+            HAVE_ROLLBACK=1
+          fi
+
           # Build first: if the build fails, nothing running has been touched.
           docker compose build --no-cache app
           NEW_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")
@@ -81,12 +91,12 @@ jobs:
           rollback() {
             echo "ERROR: $1"
             docker compose logs --tail 80 app || true
-            if [ -z "$PREV_IMAGE_ID" ]; then
+            if [ -z "$HAVE_ROLLBACK" ]; then
               echo "No previous image to roll back to."
               exit 1
             fi
-            echo "Rolling back to previous image $PREV_IMAGE_ID..."
-            docker tag "$PREV_IMAGE_ID" "$IMAGE_REF"
+            echo "Rolling back to previous image $PREV_IMAGE_ID ($ROLLBACK_REF)..."
+            docker tag "$ROLLBACK_REF" "$IMAGE_REF"
             docker compose up -d --no-build --force-recreate app
             if wait_healthy; then
               echo "Rolled back: the previous image is serving again."
@@ -111,11 +121,8 @@ jobs:
             rollback "app is running $RUNNING_IMAGE_ID, expected $NEW_IMAGE_ID"
           fi
 
-          # Keep exactly one earlier image by name for a manual rollback, and drop
-          # the untagged leftovers so the disk does not fill up build by build.
-          if [ -n "$PREV_IMAGE_ID" ] && [ "$PREV_IMAGE_ID" != "$NEW_IMAGE_ID" ]; then
-            docker tag "$PREV_IMAGE_ID" "$ROLLBACK_REF"
-          fi
+          # "$ROLLBACK_REF" (pinned above) is the one earlier image kept for a
+          # manual rollback. Drop untagged leftovers so the disk does not fill up.
           docker image prune -f >/dev/null || true
 
           docker compose ps
