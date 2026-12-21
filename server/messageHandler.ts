@@ -2,6 +2,7 @@ import type { WebSocket } from "ws";
 import { v4 as uuid } from "uuid";
 import { Player } from "./Player.js";
 import * as RoomManager from "./RoomManager.js";
+import type { GameRoom } from "./GameRoom.js";
 import { getPool } from "./db.js";
 import { AiThrottle, checkIpLimit, sanitizeName, sanitizeText, sanitizeRoomCode } from "./rateLimit.js";
 import type { ClientMessage } from "../shared/messages.js";
@@ -9,6 +10,182 @@ import type { ClientMessage } from "../shared/messages.js";
 // Maps room code -> KPI session id for active game sessions
 const roomSessionIds = new Map<string, number>();
 
+type MessageOf<T extends ClientMessage["type"]> = Extract<ClientMessage, { type: T }>;
+
+/**
+ * Messages that handleMessage answers with a hand-written case, because they
+ * do more than "find the player's room and call one thing on it": connection
+ * lifecycle (they work without a player, or set the connection's player id),
+ * KPI rows in the database, the per-connection AI throttle (checked before the
+ * room lookup, and the call is awaited), or a broadcast with silent rejects.
+ */
+type HandWrittenType =
+  | "PING"
+  | "RECONNECT"
+  | "CREATE_ROOM"
+  | "JOIN_ROOM"
+  | "LEAVE_ROOM"
+  | "START_GAME"
+  | "RETURN_TO_LOBBY"
+  | "REACT"
+  | "TRIGGER_GET_SUGGESTION"
+  | "CODENAMES_AI_HINT";
+
+/** Every other message is a room action: one entry in the table below. */
+type RoomActionType = Exclude<ClientMessage["type"], HandWrittenType>;
+
+/** The union of room-action messages, written so that `msg.type` indexes the table. */
+type RoomActionMessage<T extends RoomActionType = RoomActionType> = { [K in T]: MessageOf<K> }[T];
+
+/**
+ * What a room action does with the player's room. It returns an error to send
+ * back to the player, or null. It runs synchronously.
+ */
+type RoomAction<T extends RoomActionType> = (room: GameRoom, playerId: string, msg: MessageOf<T>) => string | null;
+
+function isHost(room: GameRoom, playerId: string): boolean {
+  const player = room.players.get(playerId);
+  return !!player?.isHost;
+}
+
+/**
+ * One entry per room-action message. The mapped type makes a missing, extra or
+ * misspelled entry a compile error, and gives each entry its own message type.
+ */
+const roomActions: { [T in RoomActionType]: RoomAction<T> } = {
+  UPDATE_SETTINGS: (room, playerId, msg) =>
+    isHost(room, playerId) ? room.updateSettings(msg.settings) : "Only host can change settings",
+
+  SUBMIT_DESCRIPTOR: (room, playerId, msg) => {
+    const word = sanitizeText(msg.word, 30);
+    return word ? room.submitDescriptor(playerId, word) : "Invalid word";
+  },
+
+  SPY_GUESS: (room, playerId, msg) => room.spyGuess(playerId, msg.locationGuess),
+
+  CALL_VOTE: (room, playerId) => room.callVote(playerId),
+
+  CAST_VOTE: (room, playerId, msg) =>
+    room.settings.mode === "MAFIA"
+      ? room.mafiaCastVote(playerId, msg.targetId)
+      : room.settings.mode === "FINGER_POINT"
+      ? room.fingerPointVote(playerId, msg.targetId)
+      : room.castVote(playerId, msg.targetId),
+
+  READY_TO_VOTE: (room, playerId) =>
+    room.settings.mode === "MAFIA"
+      ? room.mafiaReadyToVote(playerId)
+      : room.settings.mode === "FINGER_POINT"
+      ? room.fingerPointReady(playerId)
+      : room.settings.mode === "TRIGGER"
+      ? room.triggerStartGuessing(playerId)
+      : room.readyToVoteAction(playerId),
+
+  TOUCHY_VOTE: (room, playerId, msg) => room.touchyVote(playerId, msg.targetId),
+
+  TOUCHY_GUESS: (room, playerId, msg) => room.touchyGuess(playerId, msg.targetId),
+
+  TRIGGER_SUBMIT_ASSIGNMENT: (room, playerId, msg) => {
+    const trigger = sanitizeText(msg.trigger, 80);
+    const action = sanitizeText(msg.action, 80);
+    if (!trigger || !action) return "Invalid trigger or action";
+    return room.triggerSubmitAssignment(playerId, trigger, action);
+  },
+
+  TRIGGER_GUESS: (room, playerId, msg) =>
+    msg.triggerGuess === "__REVEAL__"
+      ? room.triggerSkipToReveal(playerId)
+      : room.triggerGuess(playerId, msg.targetName, sanitizeText(msg.triggerGuess, 100) ?? msg.triggerGuess),
+
+  FINGER_POINT_PICK: (room, playerId, msg) => room.fingerPointPick(playerId, msg.targetId),
+
+  MAFIA_ACTION: (room, playerId, msg) => room.mafiaAction(playerId, msg.targetId),
+
+  SUBMIT_ANSWER: (room, playerId, msg) => {
+    const answer = sanitizeText(msg.answer, 100);
+    return answer ? room.submitAnswer(playerId, answer) : "Invalid answer";
+  },
+
+  SUBMIT_PICK: (room, playerId, msg) => room.submitPick(playerId, msg.pick),
+
+  NEXT_ROUND: (room, playerId) => (isHost(room, playerId) ? room.nextRound() : "Only host can start next round"),
+
+  KICK_PLAYER: (room, playerId, msg) => room.kickPlayer(playerId, msg.targetId),
+
+  TRANSFER_HOST: (room, playerId, msg) => room.transferHost(playerId, msg.targetId),
+
+  SET_COLOR: (room, playerId, msg) => room.setPlayerColor(playerId, msg.color),
+
+  TOGGLE_PAUSE: (room, playerId) => room.togglePause(playerId),
+
+  BONUS_VOTE: (room, playerId, msg) => room.bonusCastVote(playerId, msg.targetId),
+
+  SCALE_DESCRIBE: (room, playerId, msg) => {
+    const desc = sanitizeText(msg.description, 150);
+    return desc ? room.scaleDescribe(playerId, desc) : "Invalid description";
+  },
+
+  SCALE_ADVANCE: (room, playerId) => room.scaleAdvance(playerId),
+
+  SCALE_ORDER: (room, playerId, msg) => room.scaleOrder(playerId, msg.correct),
+
+  SCALE_VOTE: (room, playerId, msg) => room.scaleVote(playerId, msg.targetId),
+
+  SCALE_NEXT: (room, playerId) => room.scaleNext(playerId),
+
+  FINISH_BONUS: (room, playerId) => (isHost(room, playerId) ? room.finishBonus(playerId) : "Only host can continue"),
+
+  CODENAMES_SET_TEAM: (room, playerId, msg) => room.setCodenamesTeam(playerId, msg.targetId, msg.team),
+
+  CODENAMES_SET_SPYMASTER: (room, playerId, msg) => room.setCodenamesSpymaster(playerId, msg.targetId),
+
+  CODENAMES_CLUE: (room, playerId, msg) => {
+    const word = sanitizeText(msg.word, 30);
+    return word ? room.codenamesGiveClue(playerId, word, msg.count) : "Invalid clue";
+  },
+
+  CODENAMES_GUESS: (room, playerId, msg) => room.codenamesGuess(playerId, msg.index),
+
+  CODENAMES_END_TURN: (room, playerId) => room.codenamesEndTurn(playerId),
+
+  SECRET_HITLER_NOMINATE: (room, playerId, msg) => room.secretHitlerNominate(playerId, msg.targetId),
+
+  SECRET_HITLER_VOTE: (room, playerId, msg) => room.secretHitlerVote(playerId, msg.ja === true),
+
+  SECRET_HITLER_DISCARD: (room, playerId, msg) => room.secretHitlerDiscard(playerId, msg.index),
+
+  SECRET_HITLER_ENACT: (room, playerId, msg) => room.secretHitlerEnact(playerId, msg.index),
+
+  SECRET_HITLER_VETO_REQUEST: (room, playerId) => room.secretHitlerVetoRequest(playerId),
+
+  SECRET_HITLER_VETO_RESPONSE: (room, playerId, msg) => room.secretHitlerVetoResponse(playerId, msg.approve === true),
+
+  SECRET_HITLER_EXECUTIVE: (room, playerId, msg) => room.secretHitlerExecutive(playerId, msg.targetId),
+
+  SECRET_HITLER_READY: (room, playerId) => room.secretHitlerReady(playerId),
+
+  SECRET_HITLER_CHAT: (room, playerId, msg) => {
+    const text = sanitizeText(msg.text, 200);
+    return text ? room.secretHitlerChat(playerId, text) : "Invalid message";
+  },
+};
+
+/**
+ * The one shared path for room actions: find the player, find their room, run
+ * the table entry, and send back the error if it returned one. A connection
+ * with no player, or a player in no room, gets no reply at all.
+ */
+function runRoomAction<T extends RoomActionType>(
+  ws: WebSocket,
+  currentPlayerId: string | null,
+  msg: RoomActionMessage<T>
+): void {
+  if (!currentPlayerId) return;
+  const room = RoomManager.getRoomForPlayer(currentPlayerId);
+  if (!room) return;
+  const err = roomActions[msg.type](room, currentPlayerId, msg);
+  if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
+}
 
 export async function handleMessage(
   ws: WebSocket,
@@ -119,119 +296,6 @@ export async function handleMessage(
       return null;
     }
 
-    case "UPDATE_SETTINGS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const player = room.players.get(currentPlayerId);
-      if (!player?.isHost) {
-        ws.send(JSON.stringify({ type: "ERROR", message: "Only host can change settings" }));
-        return null;
-      }
-      const err = room.updateSettings(msg.settings);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SUBMIT_DESCRIPTOR": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const word = sanitizeText(msg.word, 30);
-      if (!word) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid word" })); return null; }
-      const err = room.submitDescriptor(currentPlayerId, word);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SPY_GUESS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.spyGuess(currentPlayerId, msg.locationGuess);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CALL_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.callVote(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CAST_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.settings.mode === "MAFIA"
-        ? room.mafiaCastVote(currentPlayerId, msg.targetId)
-        : room.settings.mode === "FINGER_POINT"
-        ? room.fingerPointVote(currentPlayerId, msg.targetId)
-        : room.castVote(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "READY_TO_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      // Route to mafia game if in mafia mode
-      const err = room.settings.mode === "MAFIA"
-        ? room.mafiaReadyToVote(currentPlayerId)
-        : room.settings.mode === "FINGER_POINT"
-        ? room.fingerPointReady(currentPlayerId)
-        : room.settings.mode === "TRIGGER"
-        ? room.triggerStartGuessing(currentPlayerId)
-        : room.readyToVoteAction(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TOUCHY_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.touchyVote(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TOUCHY_GUESS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.touchyGuess(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TRIGGER_SUBMIT_ASSIGNMENT": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const trigger = sanitizeText(msg.trigger, 80);
-      const action = sanitizeText(msg.action, 80);
-      if (!trigger || !action) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid trigger or action" })); return null; }
-      const err = room.triggerSubmitAssignment(currentPlayerId, trigger, action);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TRIGGER_GUESS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = msg.triggerGuess === "__REVEAL__"
-        ? room.triggerSkipToReveal(currentPlayerId)
-        : room.triggerGuess(currentPlayerId, msg.targetName, sanitizeText(msg.triggerGuess, 100) ?? msg.triggerGuess);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
     case "TRIGGER_GET_SUGGESTION": {
       if (!currentPlayerId) return null;
       if (!aiThrottle.isAllowed()) {
@@ -241,58 +305,6 @@ export async function handleMessage(
       const room = RoomManager.getRoomForPlayer(currentPlayerId);
       if (!room) return null;
       const err = await room.triggerGetSuggestion(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "FINGER_POINT_PICK": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.fingerPointPick(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "MAFIA_ACTION": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.mafiaAction(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SUBMIT_ANSWER": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const answer = sanitizeText(msg.answer, 100);
-      if (!answer) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid answer" })); return null; }
-      const err = room.submitAnswer(currentPlayerId, answer);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SUBMIT_PICK": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.submitPick(currentPlayerId, msg.pick);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "NEXT_ROUND": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const player = room.players.get(currentPlayerId);
-      if (!player?.isHost) {
-        ws.send(JSON.stringify({ type: "ERROR", message: "Only host can start next round" }));
-        return null;
-      }
-      const err = room.nextRound();
       if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
       return null;
     }
@@ -328,51 +340,6 @@ export async function handleMessage(
       return null;
     }
 
-    case "KICK_PLAYER": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.kickPlayer(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TRANSFER_HOST": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.transferHost(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SET_COLOR": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.setPlayerColor(currentPlayerId, msg.color);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "TOGGLE_PAUSE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.togglePause(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "BONUS_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.bonusCastVote(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
     case "REACT": {
       if (!currentPlayerId) return null;
       const room = RoomManager.getRoomForPlayer(currentPlayerId);
@@ -397,114 +364,6 @@ export async function handleMessage(
       return null;
     }
 
-    case "SCALE_DESCRIBE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const desc = sanitizeText(msg.description, 150);
-      if (!desc) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid description" })); return null; }
-      const err = room.scaleDescribe(currentPlayerId, desc);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SCALE_ADVANCE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.scaleAdvance(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SCALE_ORDER": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.scaleOrder(currentPlayerId, msg.correct);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SCALE_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.scaleVote(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SCALE_NEXT": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.scaleNext(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "FINISH_BONUS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const player = room.players.get(currentPlayerId);
-      if (!player?.isHost) {
-        ws.send(JSON.stringify({ type: "ERROR", message: "Only host can continue" }));
-        return null;
-      }
-      const err = room.finishBonus(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CODENAMES_SET_TEAM": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.setCodenamesTeam(currentPlayerId, msg.targetId, msg.team);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CODENAMES_SET_SPYMASTER": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.setCodenamesSpymaster(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CODENAMES_CLUE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const word = sanitizeText(msg.word, 30);
-      if (!word) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid clue" })); return null; }
-      const err = room.codenamesGiveClue(currentPlayerId, word, msg.count);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CODENAMES_GUESS": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.codenamesGuess(currentPlayerId, msg.index);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "CODENAMES_END_TURN": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.codenamesEndTurn(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
     case "CODENAMES_AI_HINT": {
       if (!currentPlayerId) return null;
       if (!aiThrottle.isAllowed()) {
@@ -518,91 +377,17 @@ export async function handleMessage(
       return null;
     }
 
-    case "SECRET_HITLER_NOMINATE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerNominate(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
+    default: {
+      // Every hand-written case is above, so the compiler knows msg is a room
+      // action here. The wire does not: msg is unvalidated JSON, so only a
+      // string that is one of the table's own keys counts (not "constructor",
+      // and not ["MAFIA_ACTION"], which would index the table as a string).
+      if (typeof msg.type !== "string" || !Object.hasOwn(roomActions, msg.type)) {
+        ws.send(JSON.stringify({ type: "ERROR", message: "Unknown message type" }));
+        return null;
+      }
+      runRoomAction(ws, currentPlayerId, msg);
       return null;
     }
-
-    case "SECRET_HITLER_VOTE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerVote(currentPlayerId, msg.ja === true);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_DISCARD": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerDiscard(currentPlayerId, msg.index);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_ENACT": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerEnact(currentPlayerId, msg.index);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_VETO_REQUEST": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerVetoRequest(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_VETO_RESPONSE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerVetoResponse(currentPlayerId, msg.approve === true);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_EXECUTIVE": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerExecutive(currentPlayerId, msg.targetId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_READY": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const err = room.secretHitlerReady(currentPlayerId);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    case "SECRET_HITLER_CHAT": {
-      if (!currentPlayerId) return null;
-      const room = RoomManager.getRoomForPlayer(currentPlayerId);
-      if (!room) return null;
-      const text = sanitizeText(msg.text, 200);
-      if (!text) { ws.send(JSON.stringify({ type: "ERROR", message: "Invalid message" })); return null; }
-      const err = room.secretHitlerChat(currentPlayerId, text);
-      if (err) ws.send(JSON.stringify({ type: "ERROR", message: err }));
-      return null;
-    }
-
-    default:
-      ws.send(JSON.stringify({ type: "ERROR", message: "Unknown message type" }));
-      return null;
   }
 }
