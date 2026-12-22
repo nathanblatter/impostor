@@ -81,7 +81,7 @@ function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
   return fetch(url, { ...init, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
 }
 
-export interface SquawkUser {
+interface SquawkUser {
   id: string;
   email: string;
   email_verified: boolean;

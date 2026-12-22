@@ -2,7 +2,8 @@
 // Transport rewrite: instead of Socket.IO emits, every state change funnels
 // through a single broadcast() callback (impostor re-sends full personalized
 // state to everyone). Decision prompts and the system prompt are kept intact.
-import Anthropic from "@anthropic-ai/sdk";
+import type Anthropic from "@anthropic-ai/sdk";
+import { CLAUDE_MODEL, getAnthropicClient, hasAnthropicKey } from "../anthropic.js";
 import { logger } from "../logger.js";
 import { SecretHitlerEngine, AIActionEvent } from "./Engine.js";
 import type { AIPersonality } from "./Personalities.js";
@@ -17,8 +18,6 @@ function extractJSON(text: string): any {
   return JSON.parse(stripped.slice(start, end + 1));
 }
 
-const MODEL = "claude-sonnet-4-6";
-
 export class AiService {
   private client: Anthropic | null;
   private personalitiesMap: Map<string, AIPersonality>;
@@ -32,9 +31,7 @@ export class AiService {
     personalities: AIPersonality[],
     private narrate?: (text: string, voice: string) => void
   ) {
-    this.client = process.env.ANTHROPIC_API_KEY
-      ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
-      : null;
+    this.client = hasAnthropicKey() ? getAnthropicClient() : null;
     this.personalitiesMap = new Map(personalities.map((p) => [p.id, p]));
   }
 
@@ -134,7 +131,7 @@ export class AiService {
       const eligibleNames = eligiblePlayers.map((p) => `${p.name} (id: ${p.id})`).join(", ");
 
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 256,
         system: systemPrompt,
         messages: [{
@@ -186,7 +183,7 @@ Respond with JSON only: {"chancellorId": "<id>", "reasoning": "<1-2 sentence str
       const chanName = state.players.find((p) => p.id === state.nominatedChancellorId)?.name ?? "?";
 
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 128,
         system: systemPrompt,
         messages: [{
@@ -238,7 +235,7 @@ Respond with JSON only: {"vote": true, "reasoning": "<1 sentence>"}`,
       const choiceStr = choices.map((c, i) => `${i}: ${c}`).join(", ");
 
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 128,
         system: systemPrompt,
         messages: [{
@@ -304,7 +301,7 @@ Respond with JSON only: {"discardIndex": 0, "reasoning": "<1 sentence>"}`,
       const choiceStr = choices.map((c, i) => `${i}: ${c}`).join(", ");
 
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 128,
         system: systemPrompt,
         messages: [{
@@ -350,7 +347,7 @@ Respond with JSON only: {"enactIndex": 0, "reasoning": "<1 sentence>"}`,
       const systemPrompt = this.buildSystemPrompt(presidentId);
 
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 128,
         system: systemPrompt,
         messages: [{
@@ -424,7 +421,7 @@ Respond with JSON only: {"approve": true, "reasoning": "<1 sentence>"}`,
           const systemPrompt = this.buildSystemPrompt(presidentId);
           const names = alivePlayers.map((p) => `${p.name} (id: ${p.id})`).join(", ");
           const response = await this.client.messages.create({
-            model: MODEL,
+            model: CLAUDE_MODEL,
             max_tokens: 128,
             system: systemPrompt,
             messages: [{ role: "user", content: `EXECUTIVE POWER: Investigate a player's party loyalty (you learn if they're Liberal or Fascist).
@@ -476,7 +473,7 @@ Respond with JSON only: {"targetId": "<id>", "reasoning": "<1 sentence>"}` }],
           const systemPrompt = this.buildSystemPrompt(presidentId);
           const names = alivePlayers.map((p) => `${p.name} (id: ${p.id})`).join(", ");
           const response = await this.client.messages.create({
-            model: MODEL,
+            model: CLAUDE_MODEL,
             max_tokens: 128,
             system: systemPrompt,
             messages: [{ role: "user", content: `EXECUTIVE POWER: Special Election — you choose who becomes the next President, skipping the normal rotation.
@@ -515,7 +512,7 @@ Respond with JSON only: {"targetId": "<id>", "reasoning": "<1 sentence strategic
           const systemPrompt = this.buildSystemPrompt(presidentId);
           const names = alivePlayers.map((p) => `${p.name} (id: ${p.id})`).join(", ");
           const response = await this.client.messages.create({
-            model: MODEL,
+            model: CLAUDE_MODEL,
             max_tokens: 128,
             system: systemPrompt,
             messages: [{ role: "user", content: `EXECUTIVE POWER: Execution — you permanently kill one player. This is a critical decision.
@@ -559,7 +556,7 @@ Respond with JSON only: {"targetId": "<id>", "reasoning": "<1 sentence strategic
 
     try {
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 80,
         system: this.buildSystemPrompt(aiId),
         messages: [{
@@ -602,7 +599,7 @@ React in character — express your reaction and @mention one specific player to
 
     try {
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 80,
         system: this.buildSystemPrompt(aiId),
         messages: [{ role: "user", content: prompt }],
@@ -624,7 +621,7 @@ React in character — express your reaction and @mention one specific player to
 
     try {
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 100,
         system: this.buildSystemPrompt(aiId),
         messages: [{
@@ -697,7 +694,7 @@ They mentioned your name. Reply directly to what they said, in character. Be spe
 
     try {
       const response = await this.client.messages.create({
-        model: MODEL,
+        model: CLAUDE_MODEL,
         max_tokens: 100,
         system: this.buildSystemPrompt(aiId),
         messages: [{

@@ -4,11 +4,9 @@ import { Player } from "./Player.js";
 import * as RoomManager from "./RoomManager.js";
 import type { GameRoom } from "./GameRoom.js";
 import { getPool } from "./db.js";
+import { roomSessionIds } from "./kpi.js";
 import { AiThrottle, checkIpLimit, sanitizeName, sanitizeText, sanitizeRoomCode } from "./rateLimit.js";
 import type { ClientMessage } from "../shared/messages.js";
-
-// Maps room code -> KPI session id for active game sessions
-const roomSessionIds = new Map<string, number>();
 
 type MessageOf<T extends ClientMessage["type"]> = Extract<ClientMessage, { type: T }>;
 

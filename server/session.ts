@@ -6,7 +6,7 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import type { Request, Response } from "express";
 
-export const SESSION_COOKIE = "imp_session";
+const SESSION_COOKIE = "imp_session";
 export const SESSION_TTL_S = 30 * 24 * 3600;
 
 export interface Session {
@@ -48,7 +48,7 @@ export function decodeSession(value: string | undefined, secret: string, now = D
 }
 
 /** Minimal cookie parser — the app has no cookie middleware and only reads this one cookie. */
-export function readCookie(req: Request, name: string): string | undefined {
+function readCookie(req: Request, name: string): string | undefined {
   const header = req.headers.cookie;
   if (!header) return undefined;
   for (const part of header.split(";")) {

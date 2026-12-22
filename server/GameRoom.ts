@@ -1622,6 +1622,34 @@ export class GameRoom {
     return { teams, spymasters: { ...this.codenamesSpymasters } };
   }
 
+  /**
+   * True while a game is being played: after START_GAME and before the game's
+   * end screen. False in the lobby, on the results screen, in the bonus-stars
+   * phase, and once a mode with its own end state (Mafia, Codenames, …) is
+   * over. Used to tell a mid-game dropout from someone leaving afterwards.
+   */
+  isGameInProgress(): boolean {
+    if (this.phase === "LOBBY" || this.phase === "RESULTS" || this.phase === "BONUS") return false;
+    switch (this.settings.mode) {
+      case "MAFIA":
+        return !this.mafiaGame?.isGameOver();
+      case "FINGER_POINT":
+        return !this.fingerPointGame?.isGameOver();
+      case "TOUCHY_SUBJECTS":
+        return !this.touchyGame?.isGameOver();
+      case "TRIGGER":
+        return !this.triggerGame?.isGameOver();
+      case "SCALE":
+        return !this.scaleGame?.isGameOver();
+      case "CODENAMES":
+        return !this.codenamesGame?.isGameOver();
+      case "SECRET_HITLER":
+        return !this.secretHitlerGame?.isGameOver();
+      default:
+        return true;
+    }
+  }
+
   destroy() {
     this.clearTimer();
     WordPool.clearRoomTracking(this.code);

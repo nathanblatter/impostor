@@ -1,5 +1,5 @@
 // AI player personalities for Secret Hitler, ported from secreth's masterAiService.
-import Anthropic from "@anthropic-ai/sdk";
+import { CLAUDE_MODEL, getAnthropicClient, hasAnthropicKey } from "../anthropic.js";
 import { logger } from "../logger.js";
 
 export interface AIPersonality {
@@ -13,7 +13,7 @@ export interface AIPersonality {
 
 const VOICES = ["alloy", "echo", "fable", "nova", "shimmer"];
 
-export const FALLBACK_PERSONALITIES: Omit<AIPersonality, "id" | "voice">[] = [
+const FALLBACK_PERSONALITIES: Omit<AIPersonality, "id" | "voice">[] = [
   { name: "Ernst", traits: "paranoid, meticulous, suspicious of everyone", chatStyle: "speaks in clipped sentences with frequent accusations", bluffTendency: "high" },
   { name: "Liesel", traits: "charming, manipulative, silver-tongued", chatStyle: "speaks smoothly and reassuringly", bluffTendency: "high" },
   { name: "Viktor", traits: "blunt, aggressive, easily angered", chatStyle: "short sharp statements, rarely elaborate", bluffTendency: "medium" },
@@ -39,14 +39,14 @@ function fallbacks(count: number, takenNames: string[]): AIPersonality[] {
  */
 export async function generateAIPersonalities(count: number, takenNames: string[], timeoutMs = 15000): Promise<AIPersonality[]> {
   if (count <= 0) return [];
-  if (!process.env.ANTHROPIC_API_KEY) return fallbacks(count, takenNames);
+  if (!hasAnthropicKey()) return fallbacks(count, takenNames);
 
-  const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+  const client = getAnthropicClient();
 
   try {
     const response = await Promise.race([
       client.messages.create({
-        model: "claude-sonnet-4-6",
+        model: CLAUDE_MODEL,
         max_tokens: 1024,
         messages: [
           {

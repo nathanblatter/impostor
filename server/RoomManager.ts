@@ -1,5 +1,6 @@
 import { GameRoom } from "./GameRoom.js";
 import { Player } from "./Player.js";
+import { forgetRoomSession, recordPlayerLeft, type DepartureReason } from "./kpi.js";
 import { ROOM_CODE_LENGTH, ROOM_CODE_CHARS, RECONNECT_TIMEOUT_MS } from "../shared/constants.js";
 
 const rooms: Map<string, GameRoom> = new Map();
@@ -50,10 +51,6 @@ export function joinRoom(code: string, player: Player): GameRoom | string {
   return room;
 }
 
-export function getRoom(code: string): GameRoom | undefined {
-  return rooms.get(code.toUpperCase());
-}
-
 export function getRoomForPlayer(playerId: string): GameRoom | undefined {
   const code = playerRooms.get(playerId);
   if (!code) return undefined;
@@ -72,6 +69,43 @@ export function reconnectPlayer(playerId: string, ws: import("ws").WebSocket): {
   return { room, player };
 }
 
+/**
+ * The one place a player is taken out of a room: remove them, hand host to the
+ * first remaining player (never a spectator) if they were host, then destroy
+ * the room if nobody is left, or tell the rest.
+ */
+function removeFromRoom(room: GameRoom, code: string, player: Player): void {
+  room.removePlayer(player.id);
+  playerRooms.delete(player.id);
+
+  if (player.isHost && room.activePlayers.length > 0) {
+    room.activePlayers[0].isHost = true;
+  }
+
+  if (room.activePlayers.length === 0 && room.spectators.length === 0) {
+    room.destroy();
+    if (rooms.get(code) === room) forgetRoomSession(code);
+    rooms.delete(code);
+  } else {
+    room.broadcastState();
+  }
+}
+
+/**
+ * Record a dropout for the KPI endpoint: a player (not a spectator) who is
+ * still in the room and is about to be removed from a game that is being
+ * played. Call it before removeFromRoom. Not a dropout, so nothing is written:
+ * leaving the lobby, leaving after the game is over (results, bonus stars, a
+ * finished Mafia/Codenames/… game), a spectator going, a reconnect, and being
+ * kicked by the host (which does not come through here at all).
+ */
+function recordDeparture(room: GameRoom, player: Player, reason: DepartureReason): void {
+  if (player.isSpectator) return;
+  if (room.players.get(player.id) !== player) return;
+  if (!room.isGameInProgress()) return;
+  recordPlayerLeft(room.code, { reason, phase: room.phase, mode: room.settings.mode });
+}
+
 export function handleDisconnect(playerId: string) {
   const code = playerRooms.get(playerId);
   if (!code) return;
@@ -84,20 +118,7 @@ export function handleDisconnect(playerId: string) {
 
   if (room.phase === "LOBBY") {
     // Remove from lobby immediately
-    room.removePlayer(playerId);
-    playerRooms.delete(playerId);
-
-    // Reassign host if needed (only to non-spectators)
-    if (player.isHost && room.activePlayers.length > 0) {
-      room.activePlayers[0].isHost = true;
-    }
-
-    if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-      room.destroy();
-      rooms.delete(code);
-    } else {
-      room.broadcastState();
-    }
+    removeFromRoom(room, code, player);
   } else {
     // In-game: keep player, allow reconnect
     room.broadcastState();
@@ -105,19 +126,8 @@ export function handleDisconnect(playerId: string) {
     // Clean up after timeout
     setTimeout(() => {
       if (player.disconnectedAt && Date.now() - player.disconnectedAt >= RECONNECT_TIMEOUT_MS) {
-        room.removePlayer(playerId);
-        playerRooms.delete(playerId);
-
-        if (player.isHost && room.activePlayers.length > 0) {
-          room.activePlayers[0].isHost = true;
-        }
-
-        if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-          room.destroy();
-          rooms.delete(code);
-        } else {
-          room.broadcastState();
-        }
+        recordDeparture(room, player, "timed_out");
+        removeFromRoom(room, code, player);
       }
     }, RECONNECT_TIMEOUT_MS);
   }
@@ -135,17 +145,6 @@ export function leaveRoom(playerId: string) {
   const player = room.players.get(playerId);
   if (!player) return;
 
-  room.removePlayer(playerId);
-  playerRooms.delete(playerId);
-
-  if (player.isHost && room.activePlayers.length > 0) {
-    room.activePlayers[0].isHost = true;
-  }
-
-  if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-    room.destroy();
-    rooms.delete(code);
-  } else {
-    room.broadcastState();
-  }
+  recordDeparture(room, player, "left");
+  removeFromRoom(room, code, player);
 }

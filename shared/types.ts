@@ -45,7 +45,7 @@ export interface GameSettings {
   secretHitlerTtsNarration: boolean;
 }
 
-export interface SpectatorReveal {
+interface SpectatorReveal {
   spyId: string | null;
   impostorIds: string[];
   fakerId: string | null;
@@ -228,7 +228,7 @@ export interface TriggerState {
 
 export type ScaleSubPhase = "DESCRIBING" | "DISCUSSING" | "REVEAL" | "DONE";
 
-export interface ScaleDescription {
+interface ScaleDescription {
   playerId: string;
   playerName: string;
   description: string;

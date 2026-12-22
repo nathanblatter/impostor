@@ -6,14 +6,9 @@
 export type SecretRole = "liberal" | "fascist" | "hitler";
 export type PartyMembership = "liberal" | "fascist";
 
-export interface RoleInfo {
-  secretRole: SecretRole;
-  partyMembership: PartyMembership;
-}
-
 // ── Players ──
 
-export type SHPlayerStatus = "alive" | "dead";
+type SHPlayerStatus = "alive" | "dead";
 
 export interface SHPlayer {
   id: string;
@@ -21,13 +16,6 @@ export interface SHPlayer {
   status: SHPlayerStatus;
   isConnected: boolean;
   isAI?: boolean;
-}
-
-// What a given player is allowed to see about others
-export interface SHPlayerView extends SHPlayer {
-  // Only populated for the viewing player themselves, or if game over
-  role?: SecretRole;
-  partyMembership?: PartyMembership;
 }
 
 // ── Policies ──
@@ -67,7 +55,7 @@ export interface Government {
 
 // ── Win Condition ──
 
-export type WinCondition =
+type WinCondition =
   | "liberals-policies"
   | "liberals-hitler-killed"
   | "fascists-policies"
@@ -91,7 +79,7 @@ export interface SHChatMessage {
 
 // ── Game Log ──
 
-export type SHGameLogEntryType =
+type SHGameLogEntryType =
   | "election-passed"
   | "election-failed"
   | "policy-enacted"
@@ -183,9 +171,6 @@ export interface SHPrivateState {
 }
 
 // ── Constants ──
-
-export const SH_MIN_PLAYERS = 5;
-export const SH_MAX_PLAYERS = 10;
 
 export const POLICY_COUNTS = {
   liberal: 6,
