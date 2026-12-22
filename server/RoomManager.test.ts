@@ -572,3 +572,82 @@ describe("player_left event", () => {
     expect(h.sql).toEqual([]);
   });
 });
+
+// Kicking goes through GameRoom.kickPlayer, not through RoomManager's
+// removeFromRoom, so RoomManager's player index is not told (impostor-35).
+describe("kicking and handing host over", () => {
+  function sent(p: Player): { type: string }[] {
+    return (p.ws as unknown as FakeSocket).send.mock.calls.map((c) => JSON.parse(c[0] as string));
+  }
+
+  it("only the host can kick, never themselves, and only someone in the room", () => {
+    const { room, host, others } = roomWith("Ann", "Bob");
+    const [ann, bob] = others;
+    expect(room.kickPlayer(ann.id, bob.id)).toBe("Only host can kick players");
+    expect(room.kickPlayer(host.id, host.id)).toBe("Cannot kick yourself");
+    expect(room.kickPlayer(host.id, "nobody")).toBe("Player not found");
+    expect(room.players.size).toBe(3);
+  });
+
+  it("a kicked player is told, leaves the room and the scoreboard, and the rest are sent the new state", () => {
+    const { room, host, others } = roomWith("Ann", "Bob");
+    const [ann, bob] = others;
+    room.scores.set(ann.id, 3);
+    const w = watch(room);
+    expect(room.kickPlayer(host.id, ann.id)).toBeNull();
+    expect(sent(ann).map((m) => m.type)).toContain("KICKED");
+    expect(room.players.has(ann.id)).toBe(false);
+    expect(room.scores.has(ann.id)).toBe(false);
+    expect(w.broadcast).toHaveBeenCalledTimes(1);
+    expect(sent(bob).at(-1)?.type).toBe("GAME_STATE");
+    // A kicked player can join again under the same name, as a new player.
+    const again = makePlayer("Ann");
+    expect(RoomManager.joinRoom(room.code, again)).toBe(room);
+  });
+
+  it("the host can hand host to a player, not to a spectator or themselves", () => {
+    const { room, host, others } = roomWith("Ann");
+    const [ann] = others;
+    const spec = makePlayer("Watcher", { spectator: true });
+    RoomManager.joinRoom(room.code, spec);
+    expect(room.transferHost(ann.id, host.id)).toBe("Only host can transfer host");
+    expect(room.transferHost(host.id, spec.id)).toBe("Target player not found");
+    expect(room.transferHost(host.id, host.id)).toBe("Already host");
+    expect(room.transferHost(host.id, ann.id)).toBeNull();
+    expect([host.isHost, ann.isHost]).toEqual([false, true]);
+    // The new host leaving hands it back to the first remaining player.
+    RoomManager.leaveRoom(ann.id);
+    expect(host.isHost).toBe(true);
+  });
+
+  it("a player who reconnects keeps their identity: same id, host flag, colour and score", () => {
+    const { room, host } = roomWith("Ann");
+    room.phase = "PLAYING";
+    room.scores.set(host.id, 5);
+    const colour = host.color;
+    RoomManager.handleDisconnect(host.id);
+    const ws = socket() as unknown as WebSocket;
+    const result = RoomManager.reconnectPlayer(host.id, ws);
+    expect(result?.player).toBe(host);
+    expect(host.isHost).toBe(true);
+    expect(host.color).toBe(colour);
+    expect(room.scores.get(host.id)).toBe(5);
+    expect(host.isConnected).toBe(true);
+  });
+
+  it.fails("impostor-35: after a kick, getRoomForPlayer(kicked) is undefined", () => {
+    const { room, host, others } = roomWith("Ann");
+    room.kickPlayer(host.id, others[0].id);
+    expect(RoomManager.getRoomForPlayer(others[0].id)).toBeUndefined();
+  });
+
+  it.fails("impostor-35: the reconnect timer of a player kicked while disconnected does nothing", () => {
+    const { room, host, others } = roomWith("Ann", "Bob");
+    room.phase = "PLAYING";
+    RoomManager.handleDisconnect(others[0].id);
+    room.kickPlayer(host.id, others[0].id);
+    const w = watch(room);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(w.broadcast).not.toHaveBeenCalled();
+  });
+});
