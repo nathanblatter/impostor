@@ -33,6 +33,7 @@ vi.mock("./db.js", () => ({
 
 type Manager = typeof import("./RoomManager.js");
 let RoomManager: Manager;
+let kpi: typeof import("./kpi.js");
 
 interface FakeSocket {
   readyState: number;
@@ -75,6 +76,7 @@ beforeEach(async () => {
   h.poolEnabled = true;
   h.sql.length = 0;
   RoomManager = await import("./RoomManager.js");
+  kpi = await import("./kpi.js");
 });
 
 afterEach(() => {
@@ -398,7 +400,7 @@ describe("reconnectPlayer", () => {
   });
 });
 
-describe("what the three removal paths write to the database on main", () => {
+describe("without an open game session, no removal path writes to the database", () => {
   it("nothing", () => {
     const { room, host, others } = roomWith("Ann", "Bob");
     RoomManager.handleDisconnect(others[1].id); // lobby drop
@@ -407,6 +409,166 @@ describe("what the three removal paths write to the database on main", () => {
     RoomManager.handleDisconnect(host.id); // mid-game drop
     vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
     expect(RoomManager.getRoomCount()).toBe(0);
+    expect(h.sql).toEqual([]);
+  });
+});
+
+// The event behind /api/kpi's dropout_rate (server/main.ts): the query counts
+// sessions that have a game_events row with event_type 'player_left'.
+describe("player_left event", () => {
+  const SESSION = 41;
+  const INSERT = "INSERT INTO game_events (session_id, event_type, data) VALUES ($1, 'player_left', $2)";
+
+  /** A room mid-game with an open KPI session, as START_GAME leaves it. */
+  function gameWith(...names: string[]) {
+    const g = roomWith(...names);
+    g.room.phase = "PLAYING";
+    kpi.roomSessionIds.set(g.room.code, SESSION);
+    return g;
+  }
+
+  function events() {
+    return h.sql.map((q) => ({ sql: q.sql, session: q.params[0], data: JSON.parse(q.params[1] as string) }));
+  }
+
+  it("is written once when a player leaves mid-game", () => {
+    const { others } = gameWith("Ann", "Bob");
+    RoomManager.leaveRoom(others[0].id);
+    expect(events()).toEqual([
+      { sql: INSERT, session: SESSION, data: { reason: "left", phase: "PLAYING", mode: "IMPOSTOR" } },
+    ]);
+
+    // The socket closing afterwards, or a second leave, adds nothing.
+    RoomManager.handleDisconnect(others[0].id);
+    RoomManager.leaveRoom(others[0].id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(h.sql).toHaveLength(1);
+  });
+
+  it("is written once when a dropped player's reconnect window ends, not when they drop", () => {
+    const { others } = gameWith("Ann", "Bob");
+    RoomManager.handleDisconnect(others[0].id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS - 1);
+    expect(h.sql).toEqual([]);
+
+    vi.advanceTimersByTime(1);
+    expect(events()).toEqual([
+      { sql: INSERT, session: SESSION, data: { reason: "timed_out", phase: "PLAYING", mode: "IMPOSTOR" } },
+    ]);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS * 2);
+    expect(h.sql).toHaveLength(1);
+  });
+
+  it("is not written for a player who reconnects in time", () => {
+    const { others } = gameWith("Ann", "Bob");
+    RoomManager.handleDisconnect(others[0].id);
+    vi.advanceTimersByTime(30_000);
+    RoomManager.reconnectPlayer(others[0].id, socket() as unknown as WebSocket);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS * 2);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("drop, reconnect, drop for good: one event, not two", () => {
+    const { others } = gameWith("Ann", "Bob");
+    RoomManager.handleDisconnect(others[0].id);
+    vi.advanceTimersByTime(20_000);
+    RoomManager.reconnectPlayer(others[0].id, socket() as unknown as WebSocket);
+    vi.advanceTimersByTime(20_000);
+    RoomManager.handleDisconnect(others[0].id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS * 2);
+    expect(events().map((e) => e.data.reason)).toEqual(["timed_out"]);
+  });
+
+  it("one event per player when several go, the last one included", () => {
+    const { room, host, others } = gameWith("Ann");
+    RoomManager.leaveRoom(others[0].id);
+    RoomManager.leaveRoom(host.id);
+    expect(events().map((e) => [e.session, e.data.reason])).toEqual([
+      [SESSION, "left"],
+      [SESSION, "left"],
+    ]);
+    expect(RoomManager.getRoomCount()).toBe(0);
+    // The destroyed room's session id is dropped, so a new room that is given
+    // the same code cannot write into the old session.
+    expect(kpi.roomSessionIds.has(room.code)).toBe(false);
+  });
+
+  it("is not written in the lobby, even with a session id still on the room", () => {
+    const { room, others } = gameWith("Ann", "Bob");
+    room.phase = "LOBBY";
+    RoomManager.leaveRoom(others[0].id);
+    RoomManager.handleDisconnect(others[1].id);
+    expect(h.sql).toEqual([]);
+  });
+
+  it.each(["RESULTS", "BONUS"] as const)("is not written when leaving on the %s screen", (phase) => {
+    const { room, host, others } = gameWith("Ann", "Bob");
+    room.phase = phase;
+    RoomManager.leaveRoom(others[0].id);
+    RoomManager.handleDisconnect(others[1].id);
+    RoomManager.handleDisconnect(host.id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(RoomManager.getRoomCount()).toBe(0);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("is not written when everyone goes after a mode with its own end state is over", () => {
+    const { room, host, others } = gameWith("Ann");
+    room.settings.mode = "MAFIA";
+    let over = false;
+    // A stand-in for the mode's own game object; the state broadcast would
+    // read much more of it, so that is switched off for this room.
+    (room as unknown as { mafiaGame: unknown }).mafiaGame = { isGameOver: () => over, destroy: () => {} };
+    vi.spyOn(room, "broadcastState").mockImplementation(() => {});
+    expect(room.isGameInProgress()).toBe(true);
+    over = true;
+    expect(room.isGameInProgress()).toBe(false);
+
+    RoomManager.leaveRoom(others[0].id);
+    RoomManager.handleDisconnect(host.id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(RoomManager.getRoomCount()).toBe(0);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("is not written if the game ended while the dropped player's window was open", () => {
+    const { room, others } = gameWith("Ann", "Bob");
+    RoomManager.handleDisconnect(others[0].id);
+    room.phase = "RESULTS";
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(room.players.has(others[0].id)).toBe(false);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("is not written for a spectator", () => {
+    const { room } = gameWith("Ann");
+    const a = makePlayer("Watcher", { spectator: true });
+    const b = makePlayer("Watcher2", { spectator: true });
+    RoomManager.joinRoom(room.code, a);
+    RoomManager.joinRoom(room.code, b);
+    RoomManager.leaveRoom(a.id);
+    RoomManager.handleDisconnect(b.id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("is not written for a player the host kicked, including one kicked while disconnected", () => {
+    const { room, host, others } = gameWith("Ann", "Bob");
+    room.kickPlayer(host.id, others[0].id);
+    RoomManager.handleDisconnect(others[0].id); // their socket closing
+    RoomManager.handleDisconnect(others[1].id);
+    room.kickPlayer(host.id, others[1].id);
+    vi.advanceTimersByTime(RECONNECT_TIMEOUT_MS);
+    expect(h.sql).toEqual([]);
+  });
+
+  it("is not written before the session row exists, or without a database", () => {
+    const { room, others } = roomWith("Ann", "Bob");
+    room.phase = "PLAYING";
+    RoomManager.leaveRoom(others[0].id); // no session id yet
+    kpi.roomSessionIds.set(room.code, SESSION);
+    h.poolEnabled = false;
+    RoomManager.leaveRoom(others[1].id);
     expect(h.sql).toEqual([]);
   });
 });
