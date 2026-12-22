@@ -51,10 +51,6 @@ export function joinRoom(code: string, player: Player): GameRoom | string {
   return room;
 }
 
-export function getRoom(code: string): GameRoom | undefined {
-  return rooms.get(code.toUpperCase());
-}
-
 export function getRoomForPlayer(playerId: string): GameRoom | undefined {
   const code = playerRooms.get(playerId);
   if (!code) return undefined;

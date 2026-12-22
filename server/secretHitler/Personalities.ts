@@ -13,7 +13,7 @@ export interface AIPersonality {
 
 const VOICES = ["alloy", "echo", "fable", "nova", "shimmer"];
 
-export const FALLBACK_PERSONALITIES: Omit<AIPersonality, "id" | "voice">[] = [
+const FALLBACK_PERSONALITIES: Omit<AIPersonality, "id" | "voice">[] = [
   { name: "Ernst", traits: "paranoid, meticulous, suspicious of everyone", chatStyle: "speaks in clipped sentences with frequent accusations", bluffTendency: "high" },
   { name: "Liesel", traits: "charming, manipulative, silver-tongued", chatStyle: "speaks smoothly and reassuringly", bluffTendency: "high" },
   { name: "Viktor", traits: "blunt, aggressive, easily angered", chatStyle: "short sharp statements, rarely elaborate", bluffTendency: "medium" },

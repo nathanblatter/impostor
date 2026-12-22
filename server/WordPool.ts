@@ -321,17 +321,3 @@ Return ONLY a JSON array of strings, no other text. Example: ["Word1", "Word2", 
     console.error(`Failed to refresh category "${category}":`, err);
   }
 }
-
-export async function regenerateAll() {
-  const [wp, lp] = await Promise.all([
-    generateWordPool(),
-    generateLocationPool(),
-  ]);
-  wordPool = wp;
-  locationPool = lp;
-  saveToDisk();
-}
-
-export function getAllCategoryNames(): string[] {
-  return Object.keys(wordPool.categories);
-}

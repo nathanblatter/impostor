@@ -8,7 +8,7 @@ await esbuild.build({
   entryPoints: ["server/main.ts"],
   bundle: true,
   platform: "node",
-  target: "node20",
+  target: "node24",
   format: "esm",
   outdir: "dist/server",
   packages: "external",
