@@ -72,6 +72,27 @@ export function reconnectPlayer(playerId: string, ws: import("ws").WebSocket): {
   return { room, player };
 }
 
+/**
+ * The one place a player is taken out of a room: remove them, hand host to the
+ * first remaining player (never a spectator) if they were host, then destroy
+ * the room if nobody is left, or tell the rest.
+ */
+function removeFromRoom(room: GameRoom, code: string, player: Player): void {
+  room.removePlayer(player.id);
+  playerRooms.delete(player.id);
+
+  if (player.isHost && room.activePlayers.length > 0) {
+    room.activePlayers[0].isHost = true;
+  }
+
+  if (room.activePlayers.length === 0 && room.spectators.length === 0) {
+    room.destroy();
+    rooms.delete(code);
+  } else {
+    room.broadcastState();
+  }
+}
+
 export function handleDisconnect(playerId: string) {
   const code = playerRooms.get(playerId);
   if (!code) return;
@@ -84,20 +105,7 @@ export function handleDisconnect(playerId: string) {
 
   if (room.phase === "LOBBY") {
     // Remove from lobby immediately
-    room.removePlayer(playerId);
-    playerRooms.delete(playerId);
-
-    // Reassign host if needed (only to non-spectators)
-    if (player.isHost && room.activePlayers.length > 0) {
-      room.activePlayers[0].isHost = true;
-    }
-
-    if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-      room.destroy();
-      rooms.delete(code);
-    } else {
-      room.broadcastState();
-    }
+    removeFromRoom(room, code, player);
   } else {
     // In-game: keep player, allow reconnect
     room.broadcastState();
@@ -105,19 +113,7 @@ export function handleDisconnect(playerId: string) {
     // Clean up after timeout
     setTimeout(() => {
       if (player.disconnectedAt && Date.now() - player.disconnectedAt >= RECONNECT_TIMEOUT_MS) {
-        room.removePlayer(playerId);
-        playerRooms.delete(playerId);
-
-        if (player.isHost && room.activePlayers.length > 0) {
-          room.activePlayers[0].isHost = true;
-        }
-
-        if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-          room.destroy();
-          rooms.delete(code);
-        } else {
-          room.broadcastState();
-        }
+        removeFromRoom(room, code, player);
       }
     }, RECONNECT_TIMEOUT_MS);
   }
@@ -135,17 +131,5 @@ export function leaveRoom(playerId: string) {
   const player = room.players.get(playerId);
   if (!player) return;
 
-  room.removePlayer(playerId);
-  playerRooms.delete(playerId);
-
-  if (player.isHost && room.activePlayers.length > 0) {
-    room.activePlayers[0].isHost = true;
-  }
-
-  if (room.activePlayers.length === 0 && room.spectators.length === 0) {
-    room.destroy();
-    rooms.delete(code);
-  } else {
-    room.broadcastState();
-  }
+  removeFromRoom(room, code, player);
 }
