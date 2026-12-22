@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { CLAUDE_MODEL, getAnthropicClient } from "./anthropic.js";
 import { generateSpeech } from "./tts.js";
 import { Player } from "./Player.js";
 import type { MafiaRole, MafiaPhase, MafiaState } from "../shared/types.js";
@@ -288,9 +288,9 @@ export class MafiaGame {
   private async generateDayDirectives() {
     const aliveNames = this.alivePlayers.map((p) => p.name);
     try {
-      const client = new Anthropic();
+      const client = getAnthropicClient();
       const response = await client.messages.create({
-        model: "claude-sonnet-4-6",
+        model: CLAUDE_MODEL,
         max_tokens: 300,
         messages: [
           {
@@ -450,9 +450,9 @@ Write a dramatic 2-3 sentence ending narration revealing the outcome. Be theatri
 
   private async callClaude(prompt: string): Promise<string> {
     try {
-      const client = new Anthropic();
+      const client = getAnthropicClient();
       const response = await client.messages.create({
-        model: "claude-sonnet-4-6",
+        model: CLAUDE_MODEL,
         max_tokens: 200,
         messages: [
           {

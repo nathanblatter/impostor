@@ -1,12 +1,5 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { CLAUDE_MODEL, getAnthropicClient } from "./anthropic.js";
 import { saveAsset, getRecentAssets } from "./db.js";
-
-let client: Anthropic | null = null;
-
-function getClient(): Anthropic {
-  if (!client) client = new Anthropic();
-  return client;
-}
 
 export async function generateDescriptor(
   secretWord: string,
@@ -18,8 +11,8 @@ export async function generateDescriptor(
       ? `\nThese words have already been said: ${previousDescriptors.join(", ")}`
       : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 50,
     messages: [
       {
@@ -51,8 +44,8 @@ export async function generateDirectives(
   location: string,
   role: string
 ): Promise<string[]> {
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 300,
     messages: [
       {
@@ -101,8 +94,8 @@ export async function generateOddOneOutPrompts(): Promise<{
     ? `\n\nDo NOT reuse any of these recent prompt pairs:\n${recent.map((r: any) => `- "${r.normalPrompt}" / "${r.oddPrompt}"`).join("\n")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 200,
     messages: [
       {
@@ -153,8 +146,8 @@ Return ONLY valid JSON: { "normalPrompt": "...", "oddPrompt": "..." }${avoidList
 export async function generateOddOneOutAnswer(
   prompt: string
 ): Promise<string> {
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 60,
     messages: [
       {
@@ -179,8 +172,8 @@ export async function generateHotTakeWorstPickAndArguments(
 ): Promise<{ pickLetter: string; arguments: string[] }> {
   const optionList = options.map((o, i) => `${String.fromCharCode(65 + i)}: ${o}`).join("\n");
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 400,
     messages: [
       {
@@ -229,8 +222,8 @@ export async function generateHotTake(): Promise<{
     ? `\n\nDo NOT reuse any of these recent questions:\n${recent.map((r: any) => `- Q: "${r.question}" / Faker: "${r.fakerQuestion}" (options: ${(r.options || [r.optionA, r.optionB]).join(" / ")})`).join("\n")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 400,
     messages: [
       {
@@ -296,8 +289,8 @@ export async function generateFingerPointPrompts(
     ? `\n\nDo NOT use any of these previous prompts (generate something completely new):\n${allPrevious.map(p => `- "${p}"`).join("\n")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 200,
     messages: [
       {
@@ -345,8 +338,8 @@ export async function generateTouchyQuestion(
     ? `\n\nDo NOT reuse any of these previous questions:\n${allPrevious.map(q => `- "${q}"`).join("\n")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 100,
     messages: [
       {
@@ -395,8 +388,8 @@ export async function generateTriggerAssignments(
     ? `\n\nDo NOT reuse any of these previously used triggers:\n${usedTriggers.map((t: string) => `- "${t}"`).join("\n")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 600,
     messages: [
       {
@@ -433,8 +426,8 @@ export async function generateTriggerSuggestion(
   targetName: string,
   guesserName: string
 ): Promise<{ trigger: string; action: string }> {
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 150,
     messages: [
       {
@@ -463,8 +456,8 @@ export async function generateScaleScenario(previous: string[] = []): Promise<st
     ? `\n\nDo NOT reuse any of these: ${previous.map(s => `"${s}"`).join(", ")}`
     : "";
 
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 80,
     messages: [
       {
@@ -520,8 +513,8 @@ export async function generateCodenamesWords(adultMode: boolean): Promise<string
   // Any failure (missing API key, network, bad/short response) falls back to the
   // static word list so the board is never blank.
   try {
-    const response = await getClient().messages.create({
-      model: "claude-sonnet-4-6",
+    const response = await getAnthropicClient().messages.create({
+      model: CLAUDE_MODEL,
       max_tokens: 400,
       messages: [
         {
@@ -569,8 +562,8 @@ export async function generateCodenamesHint(
   neutralWords: string[],
   assassinWord: string | undefined
 ): Promise<{ word: string; count: number }> {
-  const response = await getClient().messages.create({
-    model: "claude-sonnet-4-6",
+  const response = await getAnthropicClient().messages.create({
+    model: CLAUDE_MODEL,
     max_tokens: 100,
     messages: [
       {

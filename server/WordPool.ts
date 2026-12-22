@@ -1,4 +1,4 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { CLAUDE_MODEL, getAnthropicClient } from "./anthropic.js";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "fs";
 import { join, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -73,9 +73,9 @@ function saveToDisk() {
 }
 
 async function generateWordPool(): Promise<WordPoolData> {
-  const client = new Anthropic();
+  const client = getAnthropicClient();
   const response = await client.messages.create({
-    model: "claude-sonnet-4-6",
+    model: CLAUDE_MODEL,
     max_tokens: 4096,
     messages: [
       {
@@ -100,9 +100,9 @@ Format: { "categories": { "Animals": ["Dog", "Cat", ...], ... } }`,
 }
 
 async function generateLocationPool(): Promise<LocationPoolData> {
-  const client = new Anthropic();
+  const client = getAnthropicClient();
   const response = await client.messages.create({
-    model: "claude-sonnet-4-6",
+    model: CLAUDE_MODEL,
     max_tokens: 4096,
     messages: [
       {
@@ -292,9 +292,9 @@ export function clearRoomTracking(roomCode: string) {
 async function refreshIfNeeded(category: string, remaining: number) {
   if (remaining >= 3) return;
   try {
-    const client = new Anthropic();
+    const client = getAnthropicClient();
     const response = await client.messages.create({
-      model: "claude-sonnet-4-6",
+      model: CLAUDE_MODEL,
       max_tokens: 1024,
       messages: [
         {
